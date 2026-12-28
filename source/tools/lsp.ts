@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ToolDefinition, ToolResult } from "./types.js";
 
@@ -47,15 +47,21 @@ const LANG_SERVERS: Record<string, ServerConfig> = {
   go: { cmd: "gopls", args: ["serve"] },
 };
 
-/** Map a file extension to the language server key used by the tool registry. */
-function extToLang(path: string): string | null {
-  if (path.endsWith(".ts") || path.endsWith(".tsx")) return "typescript";
-  if (path.endsWith(".js") || path.endsWith(".jsx")) return "javascript";
-  if (path.endsWith(".py")) return "python";
-  if (path.endsWith(".rs")) return "rust";
-  if (path.endsWith(".go")) return "go";
-  return null;
-}
+/** The language server of a file extension, and the language ID that its documents are opened with. */
+const FILE_TYPES: Record<string, { lang: string; languageId: string }> = {
+  ".ts": { lang: "typescript", languageId: "typescript" },
+  ".mts": { lang: "typescript", languageId: "typescript" },
+  ".cts": { lang: "typescript", languageId: "typescript" },
+  ".tsx": { lang: "typescript", languageId: "typescriptreact" },
+  ".js": { lang: "javascript", languageId: "javascript" },
+  ".mjs": { lang: "javascript", languageId: "javascript" },
+  ".cjs": { lang: "javascript", languageId: "javascript" },
+  ".jsx": { lang: "javascript", languageId: "javascriptreact" },
+  ".py": { lang: "python", languageId: "python" },
+  ".pyi": { lang: "python", languageId: "python" },
+  ".rs": { lang: "rust", languageId: "rust" },
+  ".go": { lang: "go", languageId: "go" },
+};
 
 /** Reuse a running language server per language, spawning one lazily on first use. */
 function getOrStartServer(lang: string): LSPServer | null {
@@ -284,7 +290,7 @@ function projectLoaded(server: LSPServer): Promise<void> {
  * servers may answer only about open documents. Queries about one document take
  * turns, so that none closes it under another. Never writes to disk.
  */
-async function withDocument<T>(server: LSPServer, lang: string, path: string, query: (uri: string) => Promise<T>): Promise<T> {
+async function withDocument<T>(server: LSPServer, languageId: string, path: string, query: (uri: string) => Promise<T>): Promise<T> {
   const uri = pathToFileURL(path).href;
   const previous = server.documents.get(uri);
   const current = (async () => {
@@ -294,7 +300,7 @@ async function withDocument<T>(server: LSPServer, lang: string, path: string, qu
     const text = await readFile(path, "utf8");
     sendMessage(server, {
       method: "textDocument/didOpen",
-      params: { textDocument: { uri, languageId: lang, version: 1, text } },
+      params: { textDocument: { uri, languageId, version: 1, text } },
     });
     try {
       return await query(uri);
@@ -470,10 +476,11 @@ export const lspTool: ToolDefinition = {
     const line = Number(input.line ?? 0);
     const character = Number(input.character ?? 0);
 
-    const lang = extToLang(filePath);
-    if (!lang) {
+    const fileType = FILE_TYPES[extname(filePath)];
+    if (!fileType) {
       return { output: `No language server configured for ${filePath}`, isError: true };
     }
+    const { lang, languageId } = fileType;
 
     const server = getOrStartServer(lang);
     if (!server) {
@@ -482,14 +489,14 @@ export const lspTool: ToolDefinition = {
 
     const position = { line, character };
     const ask = (method: string, params: Record<string, unknown> = {}) =>
-      withDocument(server, lang, filePath, uri => sendRequest(server, method, { textDocument: { uri }, ...params }));
+      withDocument(server, languageId, filePath, uri => sendRequest(server, method, { textDocument: { uri }, ...params }));
 
     try {
       let result: unknown;
 
       switch (operation) {
         case "diagnostics": {
-          const diagnostics = await withDocument(server, lang, filePath, uri => queryDiagnostics(server, uri));
+          const diagnostics = await withDocument(server, languageId, filePath, uri => queryDiagnostics(server, uri));
           return { output: formatDiagnostics(filePath, diagnostics), isError: false };
         }
 

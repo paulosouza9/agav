@@ -504,6 +504,32 @@ describe("lsp protocol order", () => {
     expect(await hover).toEqual({ output: "text", isError: false });
   });
 
+  it.each([
+    ["a.ts", "typescript-language-server", "typescript"],
+    ["a.mts", "typescript-language-server", "typescript"],
+    ["a.cts", "typescript-language-server", "typescript"],
+    ["a.tsx", "typescript-language-server", "typescriptreact"],
+    ["a.js", "typescript-language-server", "javascript"],
+    ["a.mjs", "typescript-language-server", "javascript"],
+    ["a.cjs", "typescript-language-server", "javascript"],
+    ["a.jsx", "typescript-language-server", "javascriptreact"],
+    ["a.py", "pylsp", "python"],
+    ["a.pyi", "pylsp", "python"],
+    ["a.go", "gopls", "go"],
+  ])("opens %s in %s as %s", async (path, command, languageId) => {
+    autoReply = true;
+    expect(await tool.execute({ ...input, path, operation: "definition" })).toEqual({ output: "null", isError: false });
+    expect(vi.mocked(spawn).mock.calls[0]![0]).toBe(command);
+    expect(requests.find((request) => request.method === "textDocument/didOpen")!.params)
+      .toMatchObject({ textDocument: { languageId } });
+  });
+
+  it("has no server for other files", async () => {
+    expect(await tool.execute({ ...input, path: "a.txt", operation: "definition" }))
+      .toEqual({ output: `No language server configured for ${resolve("a.txt")}`, isError: true });
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
   it("asks typescript-language-server not to answer from a single file", async () => {
     void tool.execute({ ...input, operation: "definition" });
     expect(requests[0]!.params).toMatchObject({ initializationOptions: { tsserver: { useSyntaxServer: "never" } } });
