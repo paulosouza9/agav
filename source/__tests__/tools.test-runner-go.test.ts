@@ -132,4 +132,129 @@ describe("tools/test-runner — parseGoTest", () => {
     expect(results.failed).toBe(1);
     expect(results.failures).toEqual([{ test: "TestQuiet", error: "Test failed" }]);
   });
+
+  it("never takes another test's output as a failing test's error", () => {
+    const { failures } = parseGoTest([
+      "=== RUN   TestA",
+      "    a_test.go:3: all fine",
+      "--- PASS: TestA (0.00s)",
+      "=== RUN   TestQuiet",
+      "--- FAIL: TestQuiet (0.00s)",
+      "FAIL",
+      "FAIL\texample.com/x\t0.01s",
+    ].join("\n"));
+
+    expect(failures).toEqual([{ test: "TestQuiet", error: "Test failed" }]);
+  });
+
+  it("shows whole messages, and the last ones when there are many", () => {
+    const { failures } = parseGoTest([
+      "=== RUN   TestMany",
+      "    a_test.go:4: setup done",
+      "printed",
+      "    a_test.go:6: case 0: got 0, want 9",
+      "    a_test.go:6: case 1: got 1, want 9",
+      "--- FAIL: TestMany (0.00s)",
+      "=== RUN   TestLast",
+      ...[1, 2, 3, 4, 5, 6, 7].map((step) => `    a_test.go:9: step ${step}`),
+      "    a_test.go:10: diff:",
+      "        - a",
+      "        + b",
+      "--- FAIL: TestLast (0.00s)",
+      "=== RUN   TestEq",
+      "    a_test.go:14: ",
+      "        \tError Trace:\t/work/a_test.go:14",
+      "        \tError:      \tNot equal: ",
+      "        \t            \texpected: 1",
+      "        \t            \tactual  : 2",
+      "        \tTest:       \tTestEq",
+      "--- FAIL: TestEq (0.00s)",
+      "FAIL",
+      "FAIL\texample.com/x\t0.01s",
+    ].join("\n"));
+
+    expect(failures.map(({ error, traceback }) => [error, ...traceback!.split("\n")])).toEqual([
+      ["a_test.go:4: setup done", "a_test.go:6: case 0: got 0, want 9", "a_test.go:6: case 1: got 1, want 9"],
+      ["a_test.go:9: step 5", "a_test.go:9: step 6", "a_test.go:9: step 7", "a_test.go:10: diff:", "    - a", "    + b"],
+      [
+        "a_test.go:14:",
+        "    \tError Trace:\t/work/a_test.go:14",
+        "    \tError:      \tNot equal:",
+        "    \t            \texpected: 1",
+        "    \t            \tactual  : 2",
+        "    \tTest:       \tTestEq",
+      ],
+    ]);
+  });
+
+  it("shows the reason and the place of a panic", () => {
+    const { failed, failures } = parseGoTest([
+      "=== RUN   TestSub",
+      "=== RUN   TestSub/inner",
+      "--- FAIL: TestSub (0.00s)",
+      "    --- FAIL: TestSub/inner (0.00s)",
+      "panic: assignment to entry in nil map [recovered, repanicked]",
+      "",
+      "goroutine 22 [running]:",
+      "testing.tRunner.func1.2({0x100dfac40, 0x100e44d10})",
+      "\t/usr/local/go/src/testing/testing.go:1974 +0x1a0",
+      "testing.tRunner.func1()",
+      "\t/usr/local/go/src/testing/testing.go:1977 +0x318",
+      "panic({0x100dfac40?, 0x100e44d10?})",
+      "\t/usr/local/go/src/runtime/panic.go:860 +0x12c",
+      "example.com/x.load(...)",
+      "\t/work/a_test.go:3",
+      "example.com/x.TestSub.func1(0xb2a52dc488?)",
+      "\t/work/a_test.go:4 +0x34",
+      "testing.tRunner(0xb2a52dc488, 0x100e23f80)",
+      "\t/usr/local/go/src/testing/testing.go:2036 +0xc4",
+      "created by testing.(*T).Run in goroutine 21",
+      "\t/usr/local/go/src/testing/testing.go:2101 +0x3a8",
+      "FAIL\texample.com/x\t1.100s",
+      "FAIL",
+    ].join("\n"));
+
+    const panic = {
+      error: "panic: assignment to entry in nil map [recovered, repanicked]",
+      traceback: "example.com/x.load(...)\n    /work/a_test.go:3",
+    };
+    expect(failed).toBe(1);
+    expect(failures).toEqual([{ test: "TestSub", ...panic }, { test: "TestSub/inner", ...panic }]);
+  });
+
+  it("lists packages that fail without a failing test", () => {
+    // stderr comes after stdout in what run_tests reads.
+    const { passed, failed, errors, failures } = parseGoTest([
+      "=== RUN   TestBg",
+      "panic: boom",
+      "",
+      "goroutine 35 [running]:",
+      "example.com/x/bg.TestBg.func1()",
+      "\t/work/bg/a_test.go:4 +0x2c",
+      "created by example.com/x/bg.TestBg in goroutine 34",
+      "\t/work/bg/a_test.go:4 +0x24",
+      "FAIL\texample.com/x/bg\t2.128s",
+      "no database",
+      "FAIL\texample.com/x/setup\t1.865s",
+      "FAIL\texample.com/x/broken [build failed]",
+      "FAIL\texample.com/x/vet [build failed]",
+      "FAIL",
+      "",
+      "# example.com/x/broken [example.com/x/broken.test]",
+      "broken/b_test.go:3:28: not enough arguments in call to f",
+      "\thave ()",
+      "\twant (int)",
+      "# example.com/x/vet",
+      "# [example.com/x/vet]",
+      "vet/a_test.go:3:40: fmt.Printf format %d has arg \"x\" of wrong type string",
+    ].join("\n"));
+
+    expect({ passed, failed, errors }).toEqual({ passed: 0, failed: 0, errors: 4 });
+    expect(failures).toEqual([
+      { test: "TestBg (example.com/x/bg)", error: "panic: boom", traceback: "example.com/x/bg.TestBg.func1()\n    /work/bg/a_test.go:4 +0x2c" },
+      { test: "example.com/x/setup", error: "no database" },
+      { test: "example.com/x/broken (build failed)", error: "broken/b_test.go:3:28: not enough arguments in call to f", traceback: "\thave ()\n\twant (int)" },
+      { test: "example.com/x/vet (build failed)", error: "vet/a_test.go:3:40: fmt.Printf format %d has arg \"x\" of wrong type string" },
+    ]);
+  });
 });

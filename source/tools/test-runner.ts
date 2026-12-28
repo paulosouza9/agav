@@ -205,93 +205,120 @@ function parseJsTest(output: string, framework: string): TestResults {
   return { framework, passed, failed, errors: 0, failures };
 }
 
+/** The panic that stopped a Go test and the first frame outside the standard library. */
+function goPanic(lines: string[]): Pick<TestFailure, "error" | "traceback"> | undefined {
+  const start = lines.findIndex((line) => /^(?:panic|fatal error): /.test(line));
+  if (start < 0) return undefined;
+  const root = lines.map((line) => /^\t(.*[/\\]src[/\\])(?:testing|runtime)[/\\]/.exec(line)?.[1]).find(Boolean);
+  // The frames above the last `panic(...)` belong to the test runner, which panics again.
+  const raised = lines.map((line) => line.startsWith("panic(")).lastIndexOf(true);
+  const place = lines.findIndex((line, index) => index > Math.max(start, raised)
+    && /^\t.+\.go:\d+/.test(line)
+    && !(root && line.startsWith(`\t${root}`))
+    && !/^(?:testing|runtime|main)\./.test(lines[index - 1]!));
+  return {
+    error: lines[start]!.trim(),
+    ...(place > 0 && { traceback: `${lines[place - 1]!}\n    ${lines[place]!.trim()}` }),
+  };
+}
+
+/**
+ * Why a Go test failed. `t.Log` and `t.Error` look the same in the output, so this has all messages
+ * if they fit in the list of failures, and otherwise the last ones.
+ */
+function goError(lines: string[]): Pick<TestFailure, "error" | "traceback"> | undefined {
+  const panic = goPanic(lines);
+  if (panic) return panic;
+  const messages: string[][] = [];
+  for (const line of lines) {
+    if (/^\s+\S+\.go:\d+: /.test(line)) messages.push([line.trim()]);
+    // The other lines of a message are indented by four more spaces.
+    else if (/^ {8}/.test(line)) messages.at(-1)?.push(line.slice(4).trimEnd());
+  }
+  while (messages.length > 1 && messages.flat().length > 6) messages.shift();
+  const [error, ...rest] = messages.length > 0 ? messages.flat() : lines.filter((line) => line.trim()).slice(-1);
+  return error ? { error: error.trim(), ...(rest.length > 0 && { traceback: rest.join("\n") }) } : undefined;
+}
+
+/** What the compiler or `go vet` printed for each package, below `# example.com/pkg`. */
+function goBuildErrors(lines: string[]): Map<string, string[]> {
+  const errors = new Map<string, string[]>();
+  let current: string[] | undefined;
+  for (const line of lines) {
+    const name = /^# ([^\s[]\S*)(?: \[.+\])?$/.exec(line)?.[1];
+    if (name) errors.set(name, current = []);
+    else if (!line.trim() || /^(?:=== |--- |ok|FAIL|PASS|\?)/.test(line)) current = undefined;
+    else if (!line.startsWith("# [")) current?.push(line);
+  }
+  return errors;
+}
+
 export function parseGoTest(output: string): TestResults {
   const failures: TestFailure[] = [];
   let passed = 0;
   let failed = 0;
+  let errors = 0;
 
-  const lines = output.split("\n");
-  const isGoStatusLine = (l: string) =>
-    /^(?:=== (?:RUN|PAUSE|CONT|NAME)\b|--- (?:PASS|FAIL|SKIP):)/.test(l.trim());
-  // `go test ./...` ends each package's output with its result line, e.g.
-  // "ok  \texample.com/pkg\t0.01s" or "FAIL\texample.com/pkg\t0.01s". A bare
-  // "FAIL" line has no package path, so it does not end a block.
-  const isPackageResultLine = (l: string) => /^(?:ok|FAIL|\?)\s+\S/.test(l);
+  const lines = output.split(/\r?\n/);
+  const buildErrors = goBuildErrors(lines);
 
   // Attribute diagnostics to the active test/subtest so failing siblings never borrow each other's errors.
-  // Test names repeat across packages, so diagnostics are keyed by package block as well.
-  const diagnosticsByTest = new Map<string, string>();
-  const diagnosticKey = (block: number, test: string) => `${block}\u0000${test}`;
-  let activeTest: string | undefined;
-  let block = 0;
+  // Test names repeat across packages, so each package has its own.
+  let diagnostics = new Map<string, string[]>();
+  let failedTests: string[] = [];
+  let activeTest = "";
   for (const line of lines) {
-    if (isPackageResultLine(line)) {
-      activeTest = undefined;
-      block++;
+    // `go test ./...` ends each package's output with its result line, e.g.
+    // "ok  \texample.com/pkg\t0.01s" or "FAIL\texample.com/pkg\t0.01s". A bare
+    // "FAIL" line has no package path, so it does not end a package.
+    const result = /^(ok {2}|FAIL|\? {3})\t(\S+)(?:\s+\[(\w+ failed)\])?/.exec(line);
+    if (result) {
+      const [, status, name, reason] = result;
+      failures.push(...failedTests.map((test) => ({ test, ...goFailure(diagnostics, test) })));
+      if (status === "FAIL" && failedTests.length === 0) {
+        // It didn't compile, or something stopped the program: a panic in a goroutine, os.Exit, log.Fatal.
+        errors++;
+        const [error, ...rest] = (reason && (buildErrors.get(name!) ?? [...buildErrors.values()][0])) || [];
+        failures.push({
+          test: reason ? `${name} (${reason})` : activeTest ? `${activeTest} (${name})` : name!,
+          ...(error
+            ? { error: error.trim(), ...(rest.length > 0 && { traceback: rest.join("\n") }) }
+            : goError(diagnostics.get(activeTest) ?? []) ?? { error: "The package failed without a failing test" }),
+        });
+      }
+      diagnostics = new Map();
+      failedTests = [];
+      activeTest = "";
       continue;
     }
     const trimmed = line.trim();
-    const runMatch = trimmed.match(/^=== (?:RUN|CONT|NAME)\s+(\S+)/);
-    if (runMatch) {
-      activeTest = runMatch[1];
-      continue;
-    }
-    if (/^=== PAUSE\b/.test(trimmed) || /^--- (?:PASS|SKIP):/.test(trimmed)) {
-      activeTest = undefined;
-      continue;
-    }
-    const failStatusMatch = trimmed.match(/^--- FAIL:\s+(\S+)/);
-    if (failStatusMatch) {
-      activeTest = failStatusMatch[1];
-      continue;
-    }
-    if (/^(?:FAIL|PASS|ok\s|\?\s)/.test(trimmed)) {
-      activeTest = undefined;
-      continue;
-    }
-    if (activeTest && trimmed.length > 0) {
-      diagnosticsByTest.set(diagnosticKey(block, activeTest), line);
+    const status = /^(?:=== (RUN|PAUSE|CONT|NAME)|--- (PASS|FAIL|SKIP):)\s+(\S+)/.exec(trimmed);
+    if (status) {
+      const [, event, outcome, name] = status;
+      activeTest = event === "PAUSE" || outcome === "PASS" || outcome === "SKIP" ? "" : name!;
+      if (outcome === "FAIL") failedTests.push(name!);
+      if (line.startsWith("--- PASS")) passed++;
+      if (line.startsWith("--- FAIL")) failed++;
+    } else if (/^(?:FAIL|PASS)$/.test(trimmed)) {
+      activeTest = "";
+    } else {
+      const own = diagnostics.get(activeTest);
+      if (own) own.push(line);
+      else diagnostics.set(activeTest, [line]);
     }
   }
+  // Output that was cut off has no result line.
+  failures.push(...failedTests.map((test) => ({ test, ...goFailure(diagnostics, test) })));
 
-  block = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (isPackageResultLine(line)) {
-      block++;
-      continue;
-    }
-    if (line.startsWith("--- PASS")) passed++;
-    if (line.startsWith("--- FAIL")) failed++;
+  return { framework: "go test", passed, failed, errors, failures };
+}
 
-    const nameMatch = line.match(/^\s*--- FAIL:\s+(\S+)/);
-    if (nameMatch) {
-      const testName = nameMatch[1] ?? "unknown";
-      let errLine = diagnosticsByTest.get(diagnosticKey(block, testName));
-
-      // Only fall back to scanning preceding lines for top-level tests; subtests must not borrow a sibling's diagnostic.
-      // The scan stays inside this package's output block.
-      if (!errLine && !testName.includes("/")) {
-        let chars = 0;
-        for (let j = i - 1; j >= 0 && chars < 200; j--) {
-          const candidate = lines[j]!;
-          if (isPackageResultLine(candidate)) break;
-          chars += candidate.length + 1;
-          if (candidate.trim().length > 0 && !isGoStatusLine(candidate)) {
-            errLine = candidate;
-            break;
-          }
-        }
-      }
-
-      failures.push({
-        test: testName,
-        error: errLine ?? "Test failed",
-      });
-    }
-  }
-
-  return { framework: "go test", passed, failed, errors: 0, failures };
+/** The error of a failed test, or of its first subtest that has one. */
+function goFailure(diagnostics: Map<string, string[]>, test: string): Pick<TestFailure, "error" | "traceback"> {
+  const own = goError(diagnostics.get(test) ?? []);
+  if (own) return own;
+  const subtest = [...diagnostics].find(([name, lines]) => name.startsWith(`${test}/`) && goError(lines));
+  return (subtest && goError(subtest[1])) ?? { error: "Test failed" };
 }
 
 function parseCargoTest(output: string): TestResults {
